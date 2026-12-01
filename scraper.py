@@ -16,6 +16,14 @@ HEADERS = {
     "Accept-Language": "ka,en;q=0.9",
 }
 
+FEED_SKIP_KEYWORDS = (
+    "მიწის ნაკვეთი", "უძრავი ქონება", "ბინა", "საცხოვრებელი სახლი",
+    "კომერციული ფართი", "შენობა-ნაგებობა", "იჯარა", "იჯარით",
+    "სარგებლობის უფლება", "სარგებლობაში", "წილი", "აქცია",
+    "მოთხოვნის უფლება", "ავტობუსი", "სატვირთო", "მისაბმელი",
+    "ტრაქტორი", "ექსკავატორი", "ბეტონის ტუმბო", "ამწე", "ჩარხი"
+)
+
 
 def _encode_search_url(payload: list[dict], page: int = 1) -> str:
     raw = json.dumps(payload, separators=(",", ":"))
@@ -33,32 +41,38 @@ def _encode_search_url(payload: list[dict], page: int = 1) -> str:
 def _fetch_auction_info(client: httpx.Client, lot_ids: list[str]) -> dict[str, dict]:
     if not lot_ids:
         return {}
-    resp = client.post(
-        BIDDING_API_URL,
-        json={
-            "model": {
-                "SessionKey": "0",
-                "Platform": "WEB",
-                "EntID": ",".join(lot_ids),
-                "LangId": 1,
-            }
-        },
-        headers={"Origin": BASE_URL, "Referer": f"{BASE_URL}/"},
-        timeout=30.0,
-    )
-    resp.raise_for_status()
-    data = json.loads(resp.text.lstrip("\ufeff"))
-    return {
-        str(item["EntityID"]): item
-        for item in data.get("AuctionInfoList", [])
-        if "EntityID" in item
-    }
+    result: dict[str, dict] = {}
+    for i in range(0, len(lot_ids), 50):
+        batch = lot_ids[i : i + 50]
+        resp = client.post(
+            BIDDING_API_URL,
+            json={
+                "model": {
+                    "SessionKey": "0",
+                    "Platform": "WEB",
+                    "EntID": ",".join(batch),
+                    "LangId": 1,
+                }
+            },
+            headers={"Origin": BASE_URL, "Referer": f"{BASE_URL}/"},
+            timeout=12.0,
+        )
+        resp.raise_for_status()
+        data = json.loads(resp.text.lstrip("\ufeff"))
+        for item in data.get("AuctionInfoList", []):
+            if "EntityID" in item:
+                result[str(item["EntityID"])] = item
+    return result
 
 
 def fetch_lot_ids(finished: bool = False, limit: int = 20) -> list[str]:
     lot_ids: list[str] = []
-
-    with httpx.Client(transport=httpx.HTTPTransport(retries=3), headers=HEADERS, timeout=30, follow_redirects=True) as client:
+    with httpx.Client(
+        transport=httpx.HTTPTransport(retries=1),
+        headers=HEADERS,
+        timeout=12.0,
+        follow_redirects=True,
+    ) as client:
         if finished:
             payload = [
                 {"key": "DtlSrchLotStatus", "value": "11"},
@@ -79,36 +93,99 @@ def fetch_lot_ids(finished: bool = False, limit: int = 20) -> list[str]:
                 page += 1
             return lot_ids[:limit]
 
-        # Active lots: combine closing-soonest (SortFild=3) and lowest-price (SortFild=1)
-        candidates: list[str] = []
-        for sort_field in ("3", "1"):
-            payload = [
-                {"key": "CategoryID", "value": "0"},
-                {"key": "SimpleSearchType", "value": "1006"},
-                {"key": "SearchAll", "value": "false"},
-                {"key": "SortFild", "value": sort_field},
-                {"key": "cbxPageCount", "value": str(max(limit, 20))},
-            ]
-            resp = client.get(_encode_search_url(payload, page=1))
-            resp.raise_for_status()
-            for match in re.findall(r"EntityView/(\d+)", resp.text):
-                if match not in candidates:
-                    candidates.append(match)
-
-        info_map = _fetch_auction_info(client, candidates[:40])
+        payload = [
+            {"key": "CategoryID", "value": "0"},
+            {"key": "SimpleSearchType", "value": "1006"},
+            {"key": "SearchAll", "value": "false"},
+            {"key": "SortFild", "value": "3"},
+            {"key": "cbxPageCount", "value": str(max(limit, 50))},
+        ]
+        resp = client.get(_encode_search_url(payload, page=1))
+        resp.raise_for_status()
+        candidates = list(dict.fromkeys(re.findall(r"EntityView/(\d+)", resp.text)))
+        info_map = _fetch_auction_info(client, candidates[:100])
         for lot_id in candidates:
             info = info_map.get(lot_id)
             if info and info.get("AuctionStatus") == "Live":
                 lot_ids.append(lot_id)
             if len(lot_ids) >= limit:
                 break
-
     return lot_ids[:limit]
+
+
+def fetch_unseen_live_lots(
+    seen_check,
+    max_budget_gel: float = 3000.0,
+    max_pages: int = 3,
+    include_seen: bool = False,
+) -> tuple[list[str], int]:
+    """Crawls multiple search pages to catch bulk drops, pre-filtering seen/over-budget/real-estate lots."""
+    unseen_candidates: dict[str, str] = {}
+    total_scanned_cards = 0
+
+    with httpx.Client(
+        transport=httpx.HTTPTransport(retries=1),
+        headers=HEADERS,
+        timeout=12.0,
+        follow_redirects=True,
+    ) as client:
+        # SortFild: "0" = default/newest bulk drops, "1" = lowest price, "3" = closing soonest
+        for sort_field in ("0", "1", "3"):
+            for page in range(1, max_pages + 1):
+                payload = [
+                    {"key": "CategoryID", "value": "0"},
+                    {"key": "SimpleSearchType", "value": "1006"},
+                    {"key": "SearchAll", "value": "false"},
+                    {"key": "SortFild", "value": sort_field},
+                    {"key": "cbxPageCount", "value": "100"},
+                ]
+                resp = client.get(_encode_search_url(payload, page=page))
+                resp.raise_for_status()
+
+                soup = BeautifulSoup(resp.text, "html.parser")
+                page_ids: list[str] = []
+                new_on_page = 0
+
+                for a in soup.select("a[href*='EntityView/']"):
+                    m = re.search(r"EntityView/(\d+)", a.get("href", ""))
+                    if not m:
+                        continue
+                    lot_id = m.group(1)
+                    if lot_id not in page_ids:
+                        page_ids.append(lot_id)
+                        total_scanned_cards += 1
+
+                    title_snippet = a.get_text(" ", strip=True).lower()
+                    if any(kw in title_snippet for kw in FEED_SKIP_KEYWORDS):
+                        continue
+                    if not include_seen and seen_check(lot_id):
+                        continue
+                    if lot_id not in unseen_candidates:
+                        unseen_candidates[lot_id] = title_snippet
+                        new_on_page += 1
+
+                # Stop paging this sort order if page was empty or reached already-seen bulk history
+                if not page_ids or (not include_seen and new_on_page == 0):
+                    break
+
+        candidate_ids = list(unseen_candidates.keys())
+        info_map = _fetch_auction_info(client, candidate_ids)
+
+        filtered_live_ids: list[str] = []
+        for lot_id in candidate_ids:
+            info = info_map.get(lot_id)
+            if not info or info.get("AuctionStatus") != "Live":
+                continue
+            start_price = float(info.get("PriceStart", 0.0))
+            if 0 < start_price <= max_budget_gel:
+                filtered_live_ids.append(lot_id)
+
+    return filtered_live_ids, total_scanned_cards
 
 
 def _extract_pdf_text(client: httpx.Client, pdf_url: str, max_pages: int = 5) -> str:
     try:
-        resp = client.get(pdf_url, timeout=30.0)
+        resp = client.get(pdf_url, timeout=12.0)
         resp.raise_for_status()
         if not resp.content.startswith(b"%PDF"):
             return ""
@@ -132,14 +209,18 @@ def _parse_gel(pattern: str, text: str) -> float:
 
 def fetch_lot_details(lot_id: str) -> dict:
     url = f"{BASE_URL}/Home/EntityView/{lot_id}"
-    with httpx.Client(transport=httpx.HTTPTransport(retries=3), headers=HEADERS, timeout=30, follow_redirects=True) as client:
+    with httpx.Client(
+        transport=httpx.HTTPTransport(retries=1),
+        headers=HEADERS,
+        timeout=12.0,
+        follow_redirects=True,
+    ) as client:
         resp = client.get(url)
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
 
         info = _fetch_auction_info(client, [lot_id]).get(str(lot_id), {})
 
-        # Title is inside <h4>დასახელება: ...</h4>
         title = ""
         for h4 in soup.select("#EntityHtmlBlock h4, h4"):
             text = h4.get_text(" ", strip=True)
@@ -187,7 +268,6 @@ def fetch_lot_details(lot_id: str) -> dict:
             or ("გაყიდული" in dv_status and "არ" not in dv_status)
         )
 
-        # Unauthenticated BidingList omits bidder names; PriceHighestBid / PriceStep gives bid steps
         high_bid = float(info.get("PriceHighestBid", 0.0))
         if bid_step > 0 and high_bid > 0:
             bid_count = max(1, round(high_bid / bid_step))

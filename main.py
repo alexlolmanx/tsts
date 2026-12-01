@@ -16,7 +16,7 @@ from db import (
     get_unsettled_active_lots,
     mark_outcome_recorded,
 )
-from scraper import fetch_lot_ids, fetch_lot_details
+from scraper import fetch_lot_ids, fetch_unseen_live_lots, fetch_lot_details
 from analyzer import analyze_lot
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -77,13 +77,18 @@ def send_telegram_alert(deal: dict, prefix: str = "🔥"):
 
 
 def update_historical_database():
+    timeouts = 0
     if count_historical_lots() < 15:
         print("Seeding initial historical auction outcomes...")
         for lot_id in fetch_lot_ids(finished=True, limit=15):
             try:
                 lot = fetch_lot_details(lot_id)
+                timeouts = 0
             except Exception as e:
+                timeouts += 1
                 print(f"Skipping {lot_id} due to network timeout: {e}")
+                if timeouts >= 2:
+                    return
                 continue
             if lot["starting_price_gel"] > 0:
                 mult = (
@@ -102,13 +107,17 @@ def update_historical_database():
                     "sold": lot["sold"],
                     "price_multiplier": mult,
                 })
-            time.sleep(1.2)
+            time.sleep(1.0)
 
     for lot_id in get_unsettled_active_lots(limit=10):
         try:
             lot = fetch_lot_details(lot_id)
+            timeouts = 0
         except Exception as e:
+            timeouts += 1
             print(f"Skipping {lot_id} due to network timeout: {e}")
+            if timeouts >= 2:
+                return
             continue
         if lot["is_finished"]:
             mult = (
@@ -128,28 +137,40 @@ def update_historical_database():
                 "price_multiplier": mult,
             })
             mark_outcome_recorded(lot_id)
-        time.sleep(1.2)
+        time.sleep(1.0)
 
 
 def run(test_mode: bool = False):
     init_db()
     update_historical_database()
 
-    active_ids = fetch_lot_ids(finished=False, limit=20)
-    print(f"Found {len(active_ids)} active lots on feed.")
+    active_ids, scanned_cards = fetch_unseen_live_lots(
+        seen_check=is_lot_seen,
+        max_budget_gel=MAX_BUDGET_GEL,
+        max_pages=3,
+        include_seen=test_mode,
+    )
+    print(
+        f"Crawled {scanned_cards} search listings -> "
+        f"{len(active_ids)} new live lots within {MAX_BUDGET_GEL} GEL to inspect."
+    )
 
     evaluated_deals = []
+    consecutive_timeouts = 0
 
     for lot_id in active_ids:
-        if not test_mode and is_lot_seen(lot_id):
-            continue
-
         print(f"\nInspecting lot {lot_id}...")
         try:
             lot = fetch_lot_details(lot_id)
+            consecutive_timeouts = 0
         except Exception as e:
+            consecutive_timeouts += 1
             print(f"-> Skipping {lot_id} (network timeout: {e})")
+            if consecutive_timeouts >= 3:
+                print("Aborting scan: eauction.ge is blocking/timing out this IP.")
+                break
             continue
+
         deal = analyze_lot(lot, max_budget_gel=MAX_BUDGET_GEL)
 
         if deal:
@@ -174,7 +195,7 @@ def run(test_mode: bool = False):
         if test_mode and len(evaluated_deals) >= 4:
             break
 
-        time.sleep(2.0)
+        time.sleep(1.5)
 
     if test_mode and evaluated_deals:
         best = max(evaluated_deals, key=lambda d: d["deal_score_pct"])
