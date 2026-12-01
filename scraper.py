@@ -44,7 +44,7 @@ def _fetch_auction_info(client: httpx.Client, lot_ids: list[str]) -> dict[str, d
             }
         },
         headers={"Origin": BASE_URL, "Referer": f"{BASE_URL}/"},
-        timeout=20,
+        timeout=30.0,
     )
     resp.raise_for_status()
     data = json.loads(resp.text.lstrip("\ufeff"))
@@ -58,7 +58,7 @@ def _fetch_auction_info(client: httpx.Client, lot_ids: list[str]) -> dict[str, d
 def fetch_lot_ids(finished: bool = False, limit: int = 20) -> list[str]:
     lot_ids: list[str] = []
 
-    with httpx.Client(headers=HEADERS, timeout=30, follow_redirects=True) as client:
+    with httpx.Client(transport=httpx.HTTPTransport(retries=3), headers=HEADERS, timeout=30, follow_redirects=True) as client:
         if finished:
             payload = [
                 {"key": "DtlSrchLotStatus", "value": "11"},
@@ -108,7 +108,7 @@ def fetch_lot_ids(finished: bool = False, limit: int = 20) -> list[str]:
 
 def _extract_pdf_text(client: httpx.Client, pdf_url: str, max_pages: int = 5) -> str:
     try:
-        resp = client.get(pdf_url, timeout=20)
+        resp = client.get(pdf_url, timeout=30.0)
         resp.raise_for_status()
         if not resp.content.startswith(b"%PDF"):
             return ""
@@ -132,7 +132,7 @@ def _parse_gel(pattern: str, text: str) -> float:
 
 def fetch_lot_details(lot_id: str) -> dict:
     url = f"{BASE_URL}/Home/EntityView/{lot_id}"
-    with httpx.Client(headers=HEADERS, timeout=30, follow_redirects=True) as client:
+    with httpx.Client(transport=httpx.HTTPTransport(retries=3), headers=HEADERS, timeout=30, follow_redirects=True) as client:
         resp = client.get(url)
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")

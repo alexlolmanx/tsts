@@ -80,7 +80,11 @@ def update_historical_database():
     if count_historical_lots() < 15:
         print("Seeding initial historical auction outcomes...")
         for lot_id in fetch_lot_ids(finished=True, limit=15):
-            lot = fetch_lot_details(lot_id)
+            try:
+                lot = fetch_lot_details(lot_id)
+            except Exception as e:
+                print(f"Skipping {lot_id} due to network timeout: {e}")
+                continue
             if lot["starting_price_gel"] > 0:
                 mult = (
                     round(lot["final_price_gel"] / lot["starting_price_gel"], 2)
@@ -101,7 +105,11 @@ def update_historical_database():
             time.sleep(1.2)
 
     for lot_id in get_unsettled_active_lots(limit=10):
-        lot = fetch_lot_details(lot_id)
+        try:
+                lot = fetch_lot_details(lot_id)
+            except Exception as e:
+                print(f"Skipping {lot_id} due to network timeout: {e}")
+                continue
         if lot["is_finished"]:
             mult = (
                 round(lot["final_price_gel"] / lot["starting_price_gel"], 2)
@@ -137,7 +145,11 @@ def run(test_mode: bool = False):
             continue
 
         print(f"\nInspecting lot {lot_id}...")
-        lot = fetch_lot_details(lot_id)
+        try:
+            lot = fetch_lot_details(lot_id)
+        except Exception as e:
+            print(f"-> Skipping {lot_id} (network timeout: {e})")
+            continue
         deal = analyze_lot(lot, max_budget_gel=MAX_BUDGET_GEL)
 
         if deal:
