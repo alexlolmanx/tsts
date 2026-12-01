@@ -106,10 +106,10 @@ def update_historical_database():
 
     for lot_id in get_unsettled_active_lots(limit=10):
         try:
-                lot = fetch_lot_details(lot_id)
-            except Exception as e:
-                print(f"Skipping {lot_id} due to network timeout: {e}")
-                continue
+            lot = fetch_lot_details(lot_id)
+        except Exception as e:
+            print(f"Skipping {lot_id} due to network timeout: {e}")
+            continue
         if lot["is_finished"]:
             mult = (
                 round(lot["final_price_gel"] / lot["starting_price_gel"], 2)
